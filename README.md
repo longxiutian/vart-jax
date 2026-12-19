@@ -2,7 +2,7 @@
 
 A compact single-tree implementation of **VaRT: Variational Regression Trees** in JAX and NumPyro.
 
-The v1 implementation focuses on the paper's core object: a truncated stochastic regression tree with relaxed Bernoulli split indicators, Gaussian split and leaf parameters, and a NumPyro `MixtureSameFamily` likelihood inside SVI.
+VaRT fits a truncated stochastic regression tree with relaxed Bernoulli split indicators and Gaussian split and leaf parameters using NumPyro SVI.
 
 ## Quick start
 
@@ -29,6 +29,20 @@ p(y_n | x_n) = sum_i w_i(x_n, s, beta) Normal(y_n | x_n' theta_i, sigma_i),
 ```
 
 where `w_i` combines structural leaf indicators with stochastic path probabilities.
+
+## Likelihood evaluation
+
+During fitting, each row starts with the log densities of the terminal leaves. At every level, VaRT combines the left and right child densities using the split rule, then mixes that result with the density for stopping at the parent. Each subtree contributes once. The root gives the log likelihood without constructing a separate path for each candidate leaf.
+
+`fit_vart` compiles the optimizer updates with `jax.lax.scan`. Sampling and predictive moments still use the explicit NumPyro `MixtureSameFamily` representation.
+
+Run the following command to compare the two likelihoods and their parameter gradients on the current JAX device.
+
+```bash
+uv run python benchmarks/likelihood.py --rows 8192 --depths 3 6 8
+```
+
+The benchmark reports median milliseconds per evaluation over nine blocks after compilation and warm-up. It excludes optimization and prediction. The explicit mixture can be faster for shallow trees.
 
 ## CLI style
 
