@@ -29,7 +29,6 @@ def test_compiled_fit_preserves_updates_and_progress(capsys):
     config = dict(depth=1, temperature=0.7)
     fit = fit_vart(key, X, y, **config, steps=3, learning_rate=0.02, progress_every=2)
     jax.block_until_ready(fit.losses)
-    jax.effects_barrier()
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1 and lines[0].startswith("step     2 | loss ")
 

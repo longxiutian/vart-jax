@@ -113,8 +113,8 @@ def standardize_train_test(X_train: jnp.ndarray, X_test: jnp.ndarray) -> tuple[j
     return (X_train - mean) / scale, (X_test - mean) / scale, mean, scale
 
 
-@partial(jax.jit, static_argnames=("depth", "steps", "progress_every"))
-def _fit_svi(rng_key, X, y, *, depth, steps, learning_rate, temperature, progress_every):
+@partial(jax.jit, static_argnames=("depth", "steps"))
+def _fit_svi(rng_key, X, y, *, depth, steps, learning_rate, temperature, state=None):
     # Keep the cached tree spec concrete even on the first call at a new depth.
     with jax.ensure_compile_time_eval():
         make_tree_arrays(depth)
@@ -125,20 +125,17 @@ def _fit_svi(rng_key, X, y, *, depth, steps, learning_rate, temperature, progres
         Adam(learning_rate),
         Trace_ELBO(num_particles=1),
     )
-    state = svi.init(rng_key, X, y, depth=depth, temperature=temperature)
+    # init sets up NumPyro's parameter transforms at trace time. On continuation
+    # JAX discards the unused initial state and carries the optimizer and RNG on.
+    initial = svi.init(rng_key, X, y, depth=depth, temperature=temperature)
+    if state is None:
+        state = initial
 
-    def step(state, index):
-        state, loss = svi.update(state, X, y, depth=depth, temperature=temperature)
-        if progress_every:
-            jax.lax.cond(
-                (index + 1) % progress_every == 0,
-                lambda: jax.debug.print("step {i:5d} | loss {loss:.3f}", i=index + 1, loss=loss, ordered=True),
-                lambda: None,
-            )
-        return state, loss
+    def step(state, _):
+        return svi.update(state, X, y, depth=depth, temperature=temperature)
 
-    state, losses = jax.lax.scan(step, state, jnp.arange(steps))
-    return svi.get_params(state), losses
+    state, losses = jax.lax.scan(step, state, None, length=steps)
+    return state, svi.get_params(state), losses
 
 
 def fit_vart(
@@ -154,21 +151,32 @@ def fit_vart(
 ) -> FitResult:
     """Fit VaRT with NumPyro SVI and return optimized variational params."""
 
-    params, losses = _fit_svi(
-        rng_key,
-        X,
-        y,
-        depth=depth,
-        steps=steps,
-        learning_rate=learning_rate,
-        temperature=temperature,
-        progress_every=progress_every,
-    )
+    # Only bring a scalar back to the host when progress is requested. A
+    # debug callback in the scan would require a CPU backend even on CUDA.
+    state = None
+    losses = []
+    interval = abs(progress_every) or max(steps, 1)
+    for start in range(0, max(steps, 1), interval):
+        count = min(interval, steps - start)
+        state, params, block = _fit_svi(
+            rng_key,
+            X,
+            y,
+            depth=depth,
+            steps=count,
+            learning_rate=learning_rate,
+            temperature=temperature,
+            state=state,
+        )
+        losses.append(block)
+        if progress_every and count == interval:
+            print(f"step {start + count:5d} | loss {float(block[-1]):.3f}")
+
     train_mean = jnp.zeros((X.shape[1],))
     train_scale = jnp.ones((X.shape[1],))
     return FitResult(
         params=params,
-        losses=losses,
+        losses=jnp.concatenate(losses),
         depth=depth,
         temperature=temperature,
         train_mean=train_mean,
