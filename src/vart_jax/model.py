@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -10,7 +11,7 @@ from jax import random
 from numpyro.infer import Predictive, SVI, Trace_ELBO
 from numpyro.optim import Adam
 
-from vart_jax.likelihood import leaf_mixture_distribution, mixture_moments
+from vart_jax.likelihood import TreeMixture, mixture_moments
 from vart_jax.tree import make_tree_arrays
 
 
@@ -58,7 +59,7 @@ def vart_model(
         dist.LogNormal(leaf_scale_prior_loc, leaf_scale_prior_scale).expand((arrays.num_candidates,)).to_event(1),
     )
 
-    y_dist = leaf_mixture_distribution(X, split, beta, theta, leaf_scale, arrays)
+    y_dist = TreeMixture(X, split, beta, theta, leaf_scale, arrays)
     with numpyro.plate("observations", X.shape[0]):
         numpyro.sample("y", y_dist, obs=y)
 
@@ -112,6 +113,34 @@ def standardize_train_test(X_train: jnp.ndarray, X_test: jnp.ndarray) -> tuple[j
     return (X_train - mean) / scale, (X_test - mean) / scale, mean, scale
 
 
+@partial(jax.jit, static_argnames=("depth", "steps", "progress_every"))
+def _fit_svi(rng_key, X, y, *, depth, steps, learning_rate, temperature, progress_every):
+    # Keep the cached tree spec concrete even on the first call at a new depth.
+    with jax.ensure_compile_time_eval():
+        make_tree_arrays(depth)
+
+    svi = SVI(
+        vart_model,
+        vart_guide,
+        Adam(learning_rate),
+        Trace_ELBO(num_particles=1),
+    )
+    state = svi.init(rng_key, X, y, depth=depth, temperature=temperature)
+
+    def step(state, index):
+        state, loss = svi.update(state, X, y, depth=depth, temperature=temperature)
+        if progress_every:
+            jax.lax.cond(
+                (index + 1) % progress_every == 0,
+                lambda: jax.debug.print("step {i:5d} | loss {loss:.3f}", i=index + 1, loss=loss, ordered=True),
+                lambda: None,
+            )
+        return state, loss
+
+    state, losses = jax.lax.scan(step, state, jnp.arange(steps))
+    return svi.get_params(state), losses
+
+
 def fit_vart(
     rng_key: jax.Array,
     X: jnp.ndarray,
@@ -125,26 +154,21 @@ def fit_vart(
 ) -> FitResult:
     """Fit VaRT with NumPyro SVI and return optimized variational params."""
 
-    svi = SVI(
-        vart_model,
-        vart_guide,
-        Adam(learning_rate),
-        Trace_ELBO(num_particles=1),
+    params, losses = _fit_svi(
+        rng_key,
+        X,
+        y,
+        depth=depth,
+        steps=steps,
+        learning_rate=learning_rate,
+        temperature=temperature,
+        progress_every=progress_every,
     )
-    state = svi.init(rng_key, X, y, depth=depth, temperature=temperature)
-    losses = []
-    for step in range(steps):
-        state, loss = svi.update(state, X, y, depth=depth, temperature=temperature)
-        losses.append(loss)
-        if progress_every and (step + 1) % progress_every == 0:
-            print(f"step {step + 1:5d} | loss {float(loss):.3f}")
-
-    params = svi.get_params(state)
     train_mean = jnp.zeros((X.shape[1],))
     train_scale = jnp.ones((X.shape[1],))
     return FitResult(
         params=params,
-        losses=jnp.asarray(losses),
+        losses=losses,
         depth=depth,
         temperature=temperature,
         train_mean=train_mean,
